@@ -1,0 +1,22 @@
+собираем на каждом пк
+g++ -std=c++17 -O2 exchange.cpp timing.cpp -o isis_node
+
+узнаём ip
+ip -br -4 addr
+
+
+если не собралось
+sudo apt update
+sudo apt install g++
+
+
+клиент 1
+./isis_node 1 <свой ip>
+
+клиент 2
+./isis_node 2 <свой ip>
+
+сервер
+./isis_node server <свой ip>
+
+смотрим результат 
