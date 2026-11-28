@@ -20,3 +20,39 @@ sudo apt install g++
 ./isis_node server <свой ip>
 
 смотрим результат 
+
+
+
+
+шлешка
+1. Определи имя флешки. Выполни команду сначала без флешки, затем вставь её и повтори:
+lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINTS
+
+
+
+Найди новое устройство по размеру. Например, если появился диск sdb, а под ним раздел sdb1 с файловой системой vfat или exfat, используй /dev/sdb1.
+
+2. Подключи флешку к каталогу /mnt. Если в столбце MOUNTPOINTS у раздела пусто, выполни:
+sudo mount /dev/sdb1 /mnt
+ls /mnt
+
+
+Если в MOUNTPOINTS уже указан путь, флешка подключена автоматически. Тогда пропусти mount и используй этот путь вместо /mnt дальше.
+
+3. Скопируй исходники в домашнюю папку. Если ls /mnt показывает exchange.cpp и timing.cpp, выполни:
+mkdir -p ~/piv_lomb
+cp /mnt/exchange.cpp /mnt/timing.cpp ~/piv_lomb/
+ls ~/piv_lomb
+
+
+Если на флешке оба файла лежат в папке code, команда копирования будет cp /mnt/code/exchange.cpp /mnt/code/timing.cpp ~/piv_lomb/
+
+
+
+4. Отключи флешку и собери программу. Когда ls ~/piv_lomb покажет оба файла, выполни:
+
+
+
+sudo umount /mnt
+cd ~/piv_lomb
+g++ -std=c++17 -O2 exchange.cpp timing.cpp -o isis_node
