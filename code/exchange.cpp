@@ -1,15 +1,19 @@
 #include <arpa/inet.h>
 #include <poll.h>
 #include <sys/socket.h>
-#include <unistd.h>
 
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
+// Количество ПК в обмене: сервер (ID 0) и клиенты с ID от 1 до NODE_COUNT - 1.
+// На всех ПК программа должна быть собрана с одинаковым значением.
+constexpr int NODE_COUNT = 3;
+static_assert(NODE_COUNT >= 2 && NODE_COUNT <= 256, "NODE_COUNT must be 2..256: node ID is sent in one byte");
+
 using Clock = std::chrono::steady_clock;
-void print_time(int round, Clock::time_point start);
+void print_time(unsigned long long round, Clock::time_point start);
 
 void check(int result, const char* operation) {
     if (result < 0) {
@@ -19,15 +23,18 @@ void check(int result, const char* operation) {
 }
 int main(int argc, char** argv) {
     if (argc != 3) {
-        std::fprintf(stderr, "Usage: ./isis_node <server|1|2> <local-ip>\n");
+        std::fprintf(stderr, "Usage: ./isis_node <server|1..%d> <local-ip>\n", NODE_COUNT - 1);
         return 1;
     }
     unsigned char id = 0;
-    if (std::strcmp(argv[1], "1") == 0) id = 1;
-    else if (std::strcmp(argv[1], "2") == 0) id = 2;
-    else if (std::strcmp(argv[1], "server") != 0 && std::strcmp(argv[1], "0") != 0) {
-        std::fprintf(stderr, "Expected server, 1 or 2\n");
-        return 1;
+    if (std::strcmp(argv[1], "server") != 0) {
+        char* end = nullptr;
+        const long value = std::strtol(argv[1], &end, 10);
+        if (end == argv[1] || *end != '\0' || value < 0 || value >= NODE_COUNT) {
+            std::fprintf(stderr, "Expected server or a number from 0 to %d\n", NODE_COUNT - 1);
+            return 1;
+        }
+        id = static_cast<unsigned char>(value);
     }
     const int fd = socket(AF_INET, SOCK_DGRAM, 0);
     check(fd, "socket");
@@ -49,16 +56,20 @@ int main(int argc, char** argv) {
     check(setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &membership.imr_interface,
                      sizeof(membership.imr_interface)), "IP_MULTICAST_IF");
     check(setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &membership, sizeof(membership)), "IP_ADD_MEMBERSHIP");
-    std::printf("Node %u joined\n", static_cast<unsigned>(id));
+    std::printf("Node %u joined, NODE_COUNT = %d\n", static_cast<unsigned>(id), NODE_COUNT);
     std::fflush(stdout);
 
-    for (unsigned char round = 1; round <= 10; ++round) {
+    // Обмен идёт бесконечно, остановка - Ctrl+C.
+    for (unsigned long long round = 1;; ++round) {
+        // В пакет идёт только младший байт номера раунда. Узлы отстают друг от друга
+        // не больше чем на раунд, поэтому его хватает, чтобы отличить текущий раунд от прошлого.
+        const auto tag = static_cast<unsigned char>(round);
         const auto start = Clock::now();
         auto deadline = start + std::chrono::seconds(round == 1 && id != 0 ? 60 : 5);
-        bool received[3]{};
-        for (unsigned char turn = 0; turn < 3; ++turn) {
+        bool received[NODE_COUNT]{};
+        for (int turn = 0; turn < NODE_COUNT; ++turn) {
             if (turn == id) {
-                const unsigned char packet[] = {round, id};
+                const unsigned char packet[] = {tag, id};
                 check(sendto(fd, packet, sizeof(packet), 0,
                              reinterpret_cast<const sockaddr*>(&group), sizeof(group)), "sendto");
             } else {
@@ -68,14 +79,13 @@ int main(int argc, char** argv) {
                     const int ready = ms > 0 ? poll(&event, 1, static_cast<int>(ms)) : 0;
                     check(ready, "poll");
                     if (ready == 0) {
-                        std::fprintf(stderr, "Round %u: timeout waiting for node %u\n",
-                                     unsigned(round), unsigned(turn));
+                        std::fprintf(stderr, "Round %llu: timeout waiting for node %d\n", round, turn);
                         return 1;
                     }
                     unsigned char packet[2];
                     const int size = recvfrom(fd, packet, sizeof(packet), MSG_TRUNC, nullptr, nullptr);
                     check(size, "recvfrom");
-                    if (size == 2 && packet[0] == round && packet[1] < 3) {
+                    if (size == 2 && packet[0] == tag && packet[1] < NODE_COUNT) {
                         received[packet[1]] = true;
                     }
                 }
@@ -84,5 +94,4 @@ int main(int argc, char** argv) {
         }
         if (id == 0) print_time(round, start);
     }
-    close(fd);
 }
