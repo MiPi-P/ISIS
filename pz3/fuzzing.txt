@@ -1,0 +1,35 @@
+Фаззинг parse_config (code/fuzz/fuzz_config.cpp), libFuzzer + AddressSanitizer + UndefinedBehaviorSanitizer
+$ ./fuzz_config -max_total_time=300 -max_len=4096 -dict=fuzz/config.dict -print_final_stats=1 corpus fuzz/seeds
+
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 4147899058
+INFO: Loaded 1 modules   (565 inline 8-bit counters): 565 [0x570a9ddbb6b0, 0x570a9ddbb8e5), 
+INFO: Loaded 1 PC tables (565 PCs): 565 [0x570a9ddbb8e8,0x570a9ddbdc38), 
+INFO:        0 files found in corpus
+INFO:       12 files found in fuzz/seeds
+INFO: seed corpus: files: 12 min: 7b max: 1115b total: 2393b rss: 32Mb
+#13	INITED cov: 209 ft: 357 corp: 12/2393b exec/s: 0 rss: 33Mb
+...
+#18839536	DONE   cov: 234 ft: 601 corp: 103/4774b lim: 4096 exec/s: 62589 rss: 510Mb
+Done 18839536 runs in 301 second(s)
+stat::number_of_executed_units: 18839536
+stat::average_exec_per_sec:     62589
+stat::new_units_added:          2129
+stat::slowest_unit_time_sec:    0
+stat::peak_rss_mb:              510
+Падений и нарушений проверок нет.
+
+Покрытие строк config.cpp корпусом фаззера (gcov): parse_config и вспомогательные функции - все строки,
+load_config (чтение файла с диска) фаззером не вызывается.
+File 'config.cpp'
+Lines executed:79.55% of 88
+
+Контроль: в копию parse_config намеренно добавлено копирование ключа в буфер из 32 байт без проверки длины.
+Фаззер нашёл ошибку:
+==1590==ERROR: AddressSanitizer: stack-buffer-overflow on address 0x7bfc0e10e2d0 at pc 0x5eb888965d08 bp 0x7ffdafb7feb0 sp 0x7ffdafb7f670
+WRITE of size 82 at 0x7bfc0e10e2d0 thread T0
+SUMMARY: AddressSanitizer: stack-buffer-overflow (/home/user/isis_pz3/control/fuzz_bug+0x103d07) (BuildId: f56c06e3bc4fcc88e3e7c8b22a5920719311c637) 
+
+Повторный прогон после добавления ключей duration_s и loopback (та же команда):
+Done 18087736 runs in 301 second(s)
+Падений и нарушений проверок нет.

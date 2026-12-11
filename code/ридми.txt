@@ -1,5 +1,5 @@
 собираем на каждом пк
-g++ -std=c++17 -O2 exchange.cpp timing.cpp -o isis_node
+g++ -std=c++17 -O2 -pthread exchange.cpp timing.cpp config.cpp -o isis_node
 
 узнаём ip
 ip -br -4 addr
@@ -18,6 +18,12 @@ sudo apt install g++
 
 сервер
 ./isis_node server <свой ip>
+
+замер на 10 минут (на каждом пк, сначала клиенты, потом сервер)
+chmod +x run_rt.sh
+sudo ./run_rt.sh 1 <свой ip>
+sudo ./run_rt.sh 2 <свой ip>
+sudo ./run_rt.sh server <свой ip>
 
 смотрим результат 
 
@@ -39,20 +45,20 @@ ls /mnt
 
 Если в MOUNTPOINTS уже указан путь, флешка подключена автоматически. Тогда пропусти mount и используй этот путь вместо /mnt дальше.
 
-3. Скопируй исходники в домашнюю папку. Если ls /mnt показывает exchange.cpp и timing.cpp, выполни:
+3. Скопируй исходники в домашнюю папку. Если ls /mnt показывает exchange.cpp, timing.cpp, config.cpp, config.h, isis.conf, run_rt.sh, выполни:
 mkdir -p ~/piv_lomb
-cp /mnt/exchange.cpp /mnt/timing.cpp ~/piv_lomb/
+cp /mnt/exchange.cpp /mnt/timing.cpp /mnt/config.cpp /mnt/config.h /mnt/isis.conf /mnt/run_rt.sh ~/piv_lomb/
 ls ~/piv_lomb
 
 
-Если на флешке оба файла лежат в папке code, команда копирования будет cp /mnt/code/exchange.cpp /mnt/code/timing.cpp ~/piv_lomb/
+Если на флешке файлы лежат в папке code, команда копирования будет cp /mnt/code/exchange.cpp /mnt/code/timing.cpp /mnt/code/config.cpp /mnt/code/config.h /mnt/code/isis.conf /mnt/code/run_rt.sh ~/piv_lomb/
 
 
 
-4. Отключи флешку и собери программу. Когда ls ~/piv_lomb покажет оба файла, выполни:
+4. Отключи флешку и собери программу. Когда ls ~/piv_lomb покажет все файлы, выполни:
 
 
 
 sudo umount /mnt
 cd ~/piv_lomb
-g++ -std=c++17 -O2 exchange.cpp timing.cpp -o isis_node
+g++ -std=c++17 -O2 -pthread exchange.cpp timing.cpp config.cpp -o isis_node

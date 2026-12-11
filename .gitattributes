@@ -1,2 +1,4 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# Скрипты для Linux: с переводами строк Windows они не запускаются
+*.sh text eol=lf

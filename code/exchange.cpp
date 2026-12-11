@@ -1,39 +1,32 @@
 #include <arpa/inet.h>
+#include <sched.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
-#include <climits>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
-// Количество ПК в обмене: сервер (ID 0) и клиенты с ID от 1 до NODE_COUNT - 1.
-// На всех ПК программа должна быть собрана с одинаковым значением.
-constexpr int NODE_COUNT = 3;
-static_assert(NODE_COUNT >= 2 && NODE_COUNT <= 256, "NODE_COUNT must be 2..256: node ID is sent in one byte");
+#include "config.h"
 
-// Требование к времени обмена всех со всеми. Раунды дольше считаются в статистике отдельно.
-constexpr auto EXCHANGE_LIMIT = std::chrono::microseconds(200);
-// Сервер ждёт недостающие пакеты раунда столько времени после последнего пришедшего пакета,
-// потом считает их потерянными и начинает следующий раунд.
-constexpr auto LOSS_TIMEOUT = std::chrono::milliseconds(10);
-// Если столько времени не приходит ни одного пакета, остальные ПК считаются остановленными.
-constexpr auto SILENCE_TIMEOUT = std::chrono::seconds(5);
-// Сколько клиент после запуска ждёт первый пакет.
-constexpr auto START_TIMEOUT = std::chrono::seconds(60);
+// Настройки из isis.conf. Читаются один раз при запуске, во время обмена не меняются.
+Config config;
 
 // Пакет: номер раунда (8 байт, старший байт первым) и ID отправителя.
 constexpr int PACKET_SIZE = 9;
 
 using Clock = std::chrono::steady_clock;
 
-// timing.cpp: запись CSV в отдельном потоке. Времена в наносекундах, -1 - пакета не было.
-bool csv_open(const char* path, int node_count);
-void csv_push(unsigned long long round, long long exchange_ns, int lost, const long long* node_ns);
-unsigned long long csv_close();
+// timing.cpp: запись CSV, статистика и вывод в отдельном потоке. Времена в наносекундах, -1 - пакета не было.
+bool csv_open(const char* path, int node_count, int limit_us, bool every_second);
+void csv_push(unsigned long long round, long long exchange_ns, int lost, long long stall_ns,
+              const long long* node_ns);
+void csv_close();
 
 // Ctrl+C не обрывает программу, а просит её завершиться: дописать CSV и вывести итоги.
 volatile std::sig_atomic_t stop_requested = 0;
@@ -47,43 +40,10 @@ long long to_ns(Clock::duration d) {
 struct Round {
     unsigned long long number = 0;          // 0 - клиент ещё не получил ни одного пакета
     Clock::time_point start;                // когда узел начал раунд
-    Clock::time_point events[NODE_COUNT];   // когда пришёл пакет узла (свой - когда отправлен)
-    bool has[NODE_COUNT] = {};              // пришёл ли пакет узла (свой - отправлен ли)
+    Clock::time_point events[MAX_NODES];    // когда пришёл пакет узла (свой - когда отправлен)
+    bool has[MAX_NODES] = {};               // пришёл ли пакет узла (свой - отправлен ли)
     int received = 0;                       // сколько пакетов других узлов пришло
-};
-
-// Статистика времени обмена по полным раундам и счётчик потерь.
-struct Stats {
-    unsigned long long rounds = 0;      // всего раундов
-    unsigned long long complete = 0;    // раундов без потерь
-    unsigned long long over_limit = 0;  // полных раундов дольше EXCHANGE_LIMIT
-    unsigned long long lost = 0;        // потерянных пакетов
-    long long min_ns = LLONG_MAX;
-    long long max_ns = 0;
-    double sum_ns = 0;
-
-    void add(long long exchange_ns, int lost_packets) {
-        ++rounds;
-        lost += static_cast<unsigned long long>(lost_packets);
-        if (exchange_ns < 0) return;
-        ++complete;
-        if (exchange_ns > to_ns(EXCHANGE_LIMIT)) ++over_limit;
-        min_ns = std::min(min_ns, exchange_ns);
-        max_ns = std::max(max_ns, exchange_ns);
-        sum_ns += static_cast<double>(exchange_ns);
-    }
-    void print(const char* label) const {
-        std::printf("%s: rounds %llu, exchange min/avg/max ", label, rounds);
-        if (complete > 0) {
-            std::printf("%.1f/%.1f/%.1f us", min_ns / 1000.0, sum_ns / static_cast<double>(complete) / 1000.0,
-                        max_ns / 1000.0);
-        } else {
-            std::printf("-");
-        }
-        std::printf(", over %lld us: %llu, lost packets: %llu\n",
-                    static_cast<long long>(EXCHANGE_LIMIT.count()), over_limit, lost);
-        std::fflush(stdout);
-    }
+    Clock::duration stall{};                // самая длинная остановка этой программы за раунд
 };
 
 void check(int result, const char* operation) {
@@ -93,9 +53,43 @@ void check(int result, const char* operation) {
     }
 }
 
+// Ядро, которое скрипт run_rt.sh освободил для обмена. -1 - программа запущена без скрипта.
+int dedicated_cpu() {
+    const char* text = std::getenv("ISIS_CPU");
+    if (text == nullptr) return -1;
+    char* end = nullptr;
+    const long cpu = std::strtol(text, &end, 10);
+    return end != text && *end == '\0' && cpu >= 0 && cpu < CPU_SETSIZE ? static_cast<int>(cpu) : -1;
+}
+
+// Оставляет текущему потоку только ядро cpu или, наоборот, все ядра, кроме него. Новые потоки наследуют эту настройку.
+int use_cpu(int cpu, bool only) {
+    cpu_set_t cpus;
+    if (sched_getaffinity(0, sizeof(cpus), &cpus) != 0) return -1;
+    if (only) CPU_ZERO(&cpus);
+    if (only) CPU_SET(cpu, &cpus);
+    else CPU_CLR(cpu, &cpus);
+    return sched_setaffinity(0, sizeof(cpus), &cpus);
+}
+
+// Учебная ошибка для разбора core-файла в gdb: запись за границу массива.
+// В цикле нет проверки i < size, поэтому он идёт дальше по памяти, пока не дойдёт до страницы,
+// которая программе не принадлежит. На ней ядро останавливает программу сигналом SIGSEGV.
+// volatile не даёт компилятору выбросить эту запись при оптимизации.
+[[gnu::noinline]] void crash_out_of_bounds() {
+    const int size = 16;
+    volatile int* buffer = new int[size];
+    for (int i = 0;; ++i) buffer[i] = i;
+}
+
 void begin_round(Round& round, unsigned long long number) {
-    round = Round{};
     round.number = number;
+    round.received = 0;
+    round.stall = {};
+    std::fill_n(round.has, config.node_count, false);
+    if (config.crash_round > 0 && number >= static_cast<unsigned long long>(config.crash_round)) {
+        crash_out_of_bounds();
+    }
     round.start = Clock::now();
 }
 
@@ -109,40 +103,69 @@ void send_packet(int fd, const sockaddr_in& group, Round& round, unsigned char i
     round.has[id] = true;
 }
 
-// Итог раунда: строка в очередь записи CSV и статистика. Никакого ввода-вывода здесь нет.
-void finish_round(const Round& round, unsigned char id, Stats& total, Stats& second) {
-    const int lost = NODE_COUNT - 1 - round.received;
+// Прогрев перед обменом, иначе первый раунд заметно дольше остальных: процессор выходит на полную частоту,
+// код отправки попадает в кэш, коммутатор запоминает адрес. Пакеты из одного байта остальные узлы
+// отбрасывают по размеру.
+void warm_up(int fd, const sockaddr_in& group) {
+    const unsigned char packet = 0;
+    for (int i = 0; i < 200; ++i) {
+        check(static_cast<int>(sendto(fd, &packet, sizeof(packet), 0,
+                                      reinterpret_cast<const sockaddr*>(&group), sizeof(group))), "sendto");
+        const auto next = Clock::now() + std::chrono::milliseconds(1);
+        while (Clock::now() < next) {}
+    }
+}
+
+// Итог раунда: строка в очередь потоку записи. Никакого ввода-вывода здесь нет.
+void finish_round(const Round& round, unsigned char id) {
+    const int lost = config.node_count - 1 - round.received;
     // Начало отсчёта: на сервере - перед отправкой его пакета, на клиенте - первый пришедший пакет раунда.
     Clock::time_point origin = round.start;
     if (id != 0) {
         origin = Clock::time_point::max();
-        for (int node = 0; node < NODE_COUNT; ++node) {
+        for (int node = 0; node < config.node_count; ++node) {
             if (round.has[node] && round.events[node] < origin) origin = round.events[node];
         }
     }
-    long long node_ns[NODE_COUNT];
+    long long node_ns[MAX_NODES] = {};
     Clock::time_point end = origin;
-    for (int node = 0; node < NODE_COUNT; ++node) {
+    for (int node = 0; node < config.node_count; ++node) {
         node_ns[node] = round.has[node] ? to_ns(round.events[node] - origin) : -1;
         if (round.has[node]) end = std::max(end, round.events[node]);
     }
     const long long exchange_ns = lost == 0 ? to_ns(end - origin) : -1;  // время есть только у полного раунда
-    csv_push(round.number, exchange_ns, lost, node_ns);
-    total.add(exchange_ns, lost);
-    second.add(exchange_ns, lost);
+    csv_push(round.number, exchange_ns, lost, to_ns(round.stall), node_ns);
 }
 
 int main(int argc, char** argv) {
+    // Без -c читается isis.conf из текущей папки, а если его нет, работают значения по умолчанию.
+    const char* config_path = "isis.conf";
+    const bool config_given = argc >= 3 && std::strcmp(argv[1], "-c") == 0;
+    if (config_given) {
+        config_path = argv[2];
+        argc -= 2;
+        argv += 2;
+    }
     if (argc != 3 && argc != 4) {
-        std::fprintf(stderr, "Usage: ./isis_node <server|1..%d> <local-ip> [csv-file]\n", NODE_COUNT - 1);
+        std::fprintf(stderr, "Usage: ./isis_node [-c config-file] <server|1|2|...> <local-ip> [csv-file]\n");
+        return 1;
+    }
+    std::string error;
+    errno = 0;
+    if (load_config(config_path, config, error)) {
+        std::printf("Config: %s\n", config_path);
+    } else if (!config_given && errno == ENOENT) {
+        std::printf("Config: %s not found, using defaults\n", config_path);
+    } else {
+        std::fprintf(stderr, "%s: %s\n", config_path, error.c_str());
         return 1;
     }
     unsigned char id = 0;
     if (std::strcmp(argv[1], "server") != 0) {
         char* end = nullptr;
         const long value = std::strtol(argv[1], &end, 10);
-        if (end == argv[1] || *end != '\0' || value < 0 || value >= NODE_COUNT) {
-            std::fprintf(stderr, "Expected server or a number from 0 to %d\n", NODE_COUNT - 1);
+        if (end == argv[1] || *end != '\0' || value < 0 || value >= config.node_count) {
+            std::fprintf(stderr, "Expected server or a number from 0 to %d\n", config.node_count - 1);
             return 1;
         }
         id = static_cast<unsigned char>(value);
@@ -152,8 +175,8 @@ int main(int argc, char** argv) {
 
     sockaddr_in group{};
     group.sin_family = AF_INET;
-    group.sin_port = htons(5000);
-    inet_pton(AF_INET, "239.10.0.1", &group.sin_addr);
+    group.sin_port = htons(static_cast<uint16_t>(config.port));
+    inet_pton(AF_INET, config.group.c_str(), &group.sin_addr);
 
     ip_mreq membership{};
     membership.imr_multiaddr = group.sin_addr;
@@ -166,37 +189,52 @@ int main(int argc, char** argv) {
     check(bind(fd, reinterpret_cast<const sockaddr*>(&group), sizeof(group)), "bind");
     check(setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &membership.imr_interface,
                      sizeof(membership.imr_interface)), "IP_MULTICAST_IF");
+    // Копия своего пакета нужна, только если другие узлы запущены на этом же ПК. В сети она лишь тратит время.
+    check(setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &config.loopback, sizeof(config.loopback)),
+          "IP_MULTICAST_LOOP");
     check(setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &membership, sizeof(membership)), "IP_ADD_MEMBERSHIP");
 
     // По умолчанию времена пишутся в node<ID>.csv в текущей папке, другое имя - третьим аргументом.
     char default_csv[32];
     std::snprintf(default_csv, sizeof(default_csv), "node%u.csv", static_cast<unsigned>(id));
     const char* csv_path = argc == 4 ? argv[3] : default_csv;
-    if (!csv_open(csv_path, NODE_COUNT)) {
+    // Поток записи создаётся, пока выделенное ядро запрещено, и остаётся на остальных. Потом занимаем ядро сами.
+    const int cpu = dedicated_cpu();
+    if (cpu >= 0) use_cpu(cpu, false);
+    if (!csv_open(csv_path, config.node_count, config.exchange_limit_us, id == 0)) {
         std::perror(csv_path);
         return 1;
     }
+    if (cpu >= 0) check(use_cpu(cpu, true), "ISIS_CPU");
+    const bool locked = mlockall(MCL_CURRENT) == 0;  // память программы не выгружается на диск
     std::signal(SIGINT, request_stop);
     std::signal(SIGTERM, request_stop);
-    std::printf("Node %u joined, NODE_COUNT = %d, CSV: %s\n", static_cast<unsigned>(id), NODE_COUNT, csv_path);
+    std::printf("Node %u joined, node_count = %d, group %s:%d, CSV: %s\n", static_cast<unsigned>(id),
+                config.node_count, config.group.c_str(), config.port, csv_path);
+    if (cpu >= 0) std::printf("Exchange on dedicated CPU %d, memory locked: %s\n", cpu, locked ? "yes" : "no");
+    else std::printf("No dedicated CPU. For stable times start with sudo ./run_rt.sh\n");
     std::fflush(stdout);
 
-    Round cur;              // текущий раунд
-    Stats total, second;    // за весь прогон и за последнюю секунду
+    const auto loss_timeout = std::chrono::milliseconds(config.loss_timeout_ms);
+    const auto silence_timeout = std::chrono::seconds(config.silence_timeout_s);
+    const auto start_timeout = std::chrono::seconds(config.start_timeout_s);
+
+    warm_up(fd, group);
+
+    Round cur;  // текущий раунд
     const auto started = Clock::now();
     auto last_packet = started;  // когда пришёл последний нужный пакет
-    auto last_report = started;
+    auto last_loop = started;    // когда начался прошлый оборот цикла обмена
 
-    // Завершить раунд и начать следующий. Сервер раз в секунду печатает сводку -
-    // между раундами, поэтому на измеренное время обмена это не влияет.
+    // Завершить раунд и начать следующий. По истечении duration_s сервер новый раунд не начинает.
     auto next_round = [&] {
-        finish_round(cur, id, total, second);
-        if (id == 0 && Clock::now() - last_report >= std::chrono::seconds(1)) {
-            second.print("1 s");
-            second = Stats{};
-            last_report = Clock::now();
+        finish_round(cur, id);
+        if (id == 0 && config.duration_s > 0 && Clock::now() - started >= std::chrono::seconds(config.duration_s)) {
+            stop_requested = 1;
+            return;
         }
         begin_round(cur, cur.number + 1);
+        last_loop = cur.start;
         if (id == 0) send_packet(fd, group, cur, id);
     };
     if (id == 0) {
@@ -204,26 +242,31 @@ int main(int argc, char** argv) {
         send_packet(fd, group, cur, id);
     }
 
-    // Обмен идёт до Ctrl+C. Пакеты ждём активно, без сна: процесс не тратит время на пробуждение,
+    // Обмен идёт до Ctrl+C или до конца duration_s. Пакеты ждём активно, без сна: процесс не тратит время на пробуждение,
     // зато занимает одно ядро на 100%. Потерянные пакеты обмен не останавливают.
     int exit_code = 0;
     unsigned char packet[PACKET_SIZE];
     while (!stop_requested) {
+        // Оборот цикла занимает единицы микросекунд. Длинная пауза между оборотами значит,
+        // что этот ПК отвлёкся и задержка возникла здесь, а не в сети.
+        const auto now = Clock::now();
+        cur.stall = std::max(cur.stall, now - last_loop);
+        last_loop = now;
+
         // Раунд собран: свой пакет отправлен, пакеты всех остальных узлов пришли.
-        if (cur.number != 0 && cur.has[id] && cur.received == NODE_COUNT - 1) {
+        if (cur.number != 0 && cur.has[id] && cur.received == config.node_count - 1) {
             next_round();
             continue;
         }
 
-        const auto now = Clock::now();
-        const auto silence = cur.number == 0 ? START_TIMEOUT : SILENCE_TIMEOUT;
+        const auto silence = cur.number == 0 ? start_timeout : silence_timeout;
         if (now >= (cur.number == 0 ? started : last_packet) + silence) {
             std::fprintf(stderr, "No packets for %lld s, stopping\n", static_cast<long long>(silence.count()));
             exit_code = 1;
             break;
         }
-        // Недостающие пакеты не пришли за LOSS_TIMEOUT: сервер считает их потерянными и начинает следующий раунд.
-        if (id == 0 && now >= std::max(cur.start, last_packet) + LOSS_TIMEOUT) {
+        // Недостающие пакеты не пришли за loss_timeout: сервер считает их потерянными и начинает следующий раунд.
+        if (id == 0 && now >= std::max(cur.start, last_packet) + loss_timeout) {
             next_round();
             continue;
         }
@@ -241,17 +284,16 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 8; ++i) number = (number << 8) | packet[i];
         const int from = packet[8];
         // Свой пакет (он возвращается через multicast loopback) и неизвестные ID пропускаем.
-        if (from == id || from >= NODE_COUNT) continue;
+        if (from == id || from >= config.node_count) continue;
         if (cur.number == 0) begin_round(cur, number);  // клиент подключается к уже идущему обмену
         if (number < cur.number) continue;  // пакет прошлого раунда опоздал и уже учтён как потерянный
         if (number > cur.number) {
             if (id == 0) continue;  // клиенты не могут опередить сервер
             // Начался новый раунд, а текущий не собрался: недостающие пакеты потеряны.
-            finish_round(cur, id, total, second);
+            finish_round(cur, id);
             // Раунды, из которых до этого ПК не дошло ни одного пакета.
             for (unsigned long long skipped = cur.number + 1; skipped < number; ++skipped) {
-                csv_push(skipped, -1, NODE_COUNT - 1, nullptr);
-                total.add(-1, NODE_COUNT - 1);
+                csv_push(skipped, -1, config.node_count - 1, -1, nullptr);
             }
             begin_round(cur, number);
         }
@@ -264,8 +306,6 @@ int main(int argc, char** argv) {
         if (id != 0 && from == id - 1 && !cur.has[id]) send_packet(fd, group, cur, id);
     }
 
-    total.print("Total");
-    const unsigned long long dropped_rows = csv_close();
-    if (dropped_rows > 0) std::fprintf(stderr, "CSV: %llu rows were not written\n", dropped_rows);
+    csv_close();
     return exit_code;
 }

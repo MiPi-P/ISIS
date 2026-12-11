@@ -1,7 +1,8 @@
 """Статистика и гистограмма времени обмена по CSV-файлу узла.
 
-Запуск: python analyze.py node0.csv [порог_мкс]
-Рядом с CSV появится <имя>_hist.png.
+Запуск: python analyze.py node0.csv [node1.csv node2.csv ...] [порог_мкс]
+Считается первый файл. Остальные (с других ПК из того же прогона) нужны, чтобы понять,
+какой ПК притормозил в медленных раундах. Рядом с CSV появится <имя>_hist.png.
 """
 import sys
 from pathlib import Path
@@ -12,8 +13,10 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-path = Path(sys.argv[1] if len(sys.argv) > 1 else "node0.csv")
-limit_us = float(sys.argv[2]) if len(sys.argv) > 2 else 200.0
+files = [Path(a) for a in sys.argv[1:] if a.endswith(".csv")] or [Path("node0.csv")]
+numbers = [float(a) for a in sys.argv[1:] if not a.endswith(".csv")]
+path, others = files[0], files[1:]
+limit_us = numbers[0] if numbers else 200.0
 
 df = pd.read_csv(path, sep=";")
 nodes = [c for c in df.columns if c.startswith("node")]
@@ -43,6 +46,17 @@ print("Шаги цепочки (медиана / 99%, мкс):")
 for a, b in zip(nodes, nodes[1:]):
     d = (complete[b] - complete[a]).to_numpy(dtype=np.float64) / 1000.0
     print(f"  {a} -> {b}: {np.median(d):.1f} / {np.percentile(d, 99):.1f}")
+
+# stall_ns - самая длинная пауза самой программы за раунд. Обычно это единицы микросекунд, длинная пауза
+# значит, что задержка возникла на этом ПК, а не в сети.
+if "stall_ns" in df and over > 0:
+    slow = complete.loc[complete["exchange_ns"] > limit_us * 1000, ["round", "stall_ns"]]
+    print(f"Кто притормозил в медленных раундах (пауза программы дольше 50 мкс), всего раундов {len(slow)}:")
+    print(f"  {path.name}: {int((slow['stall_ns'] > 50_000).sum())}")
+    for other in others:
+        pauses = pd.read_csv(other, sep=";", usecols=["round", "stall_ns"])
+        pauses = pauses[pauses["round"].isin(slow["round"])]
+        print(f"  {other.name}: {int((pauses['stall_ns'] > 50_000).sum())}")
 
 fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
 hi = max(limit_us * 1.5, np.percentile(ex, 99.9))
