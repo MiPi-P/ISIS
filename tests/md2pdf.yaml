@@ -1,0 +1,35 @@
+# Настройки pandoc для md2pdf.bat: PDF собирает typst, формат A4, шрифт Times New Roman,
+# поля как в отчётах по ГОСТ: слева 3 см, справа 1,5 см, сверху и снизу 2 см.
+pdf-engine: typst
+variables:
+  papersize: a4
+  mainfont: Times New Roman
+  fontsize: 12pt
+  lang: ru
+  margin:
+    left: 3cm
+    right: 1.5cm
+    top: 2cm
+    bottom: 2cm
+  # дополнительные правила typst: абзацный отступ 1,25 см, списки с тире и нумерацией 1)
+  # без растяжки строк, таблицы с сеткой, подпись «Таблица N — …» слева над таблицей, таблицы переносятся
+  # на следующую страницу с повтором шапки, разделы с новой страницы,
+  # команды на сером фоне
+  header-includes: |
+    #set par(first-line-indent: (amount: 1.25cm, all: true))
+    #set list(marker: [–], indent: 1.25cm)
+    #set enum(numbering: "1)", indent: 1.25cm)
+    #show list: set par(justify: false)
+    #show enum: set par(justify: false)
+    #set table(stroke: 0.5pt)
+    #show table.cell.where(y: 0): set text(weight: "bold")
+    #set figure.caption(separator: [ — ])
+    #show figure.caption: set align(left)
+    #show figure.where(kind: table): set block(breakable: true)
+    #show heading.where(level: 1): it => {
+      context if query(heading.where(level: 1)).first().location() != it.location() {
+        pagebreak(weak: true)
+      }
+      it
+    }
+    #show raw.where(block: true): block.with(fill: luma(244), inset: (x: 6pt, y: 5pt), width: 100%)
